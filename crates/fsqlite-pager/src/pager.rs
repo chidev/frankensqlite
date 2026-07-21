@@ -9205,6 +9205,13 @@ where
         if self.write_set.remove(&page_no).is_some() {
             remove_page_sorted(&mut self.write_pages_sorted, page_no);
         }
+        // A freed page cannot be read again in this transaction. Keeping its
+        // snapshot image pins every page of a dropped B-tree until commit.
+        self.txn_read_cache.borrow_mut().remove(&page_no);
+        // The shared cache is an optimization, not transaction state. A freed
+        // page must not consume its bounded buffer pool for the rest of a
+        // large DROP; readers that still need the committed image can reload it.
+        self.cache.evict(page_no);
         Ok(())
     }
 
@@ -12250,6 +12257,27 @@ mod tests {
             p2.get(),
             p.get()
         );
+    }
+
+    #[test]
+    fn test_free_page_releases_transaction_read_cache() {
+        let (pager, _) = test_pager();
+        let cx = Cx::new();
+        let ps = PageSize::DEFAULT.as_usize();
+
+        let mut seed = pager.begin(&cx, TransactionMode::Immediate).unwrap();
+        let page = seed.allocate_page(&cx).unwrap();
+        seed.write_page(&cx, page, &vec![0_u8; ps]).unwrap();
+        seed.commit(&cx).unwrap();
+
+        let mut txn = pager.begin(&cx, TransactionMode::Immediate).unwrap();
+        txn.get_page(&cx, page).unwrap();
+        assert!(txn.txn_read_cache.borrow().get(&page).is_some());
+        assert!(txn.cache.contains(page));
+
+        txn.free_page(&cx, page).unwrap();
+        assert!(txn.txn_read_cache.borrow().get(&page).is_none());
+        assert!(!txn.cache.contains(page));
     }
 
     #[test]
