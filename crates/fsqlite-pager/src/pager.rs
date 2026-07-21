@@ -6443,6 +6443,25 @@ impl StagedPage {
 /// batches increase lock contention on write-heavy workloads.
 const PAGE_LEASE_BATCH_SIZE: u32 = 8;
 
+/// File-backed read transactions may walk a database much larger than the
+/// working set (for example, integrity scans and bulk ingest lookups). Keep
+/// their private repeat-read cache bounded; the shared page cache remains the
+/// reusable cache after this transaction-local window rolls over.
+const TXN_READ_CACHE_MAX_PAGES: usize = 8_192;
+
+fn cache_transaction_read_page(
+    cache: &mut PagePageMap<PageData>,
+    page_no: PageNumber,
+    page: PageData,
+    memory_vfs: bool,
+    max_pages: usize,
+) {
+    if !memory_vfs && !cache.contains_key(&page_no) && cache.len() >= max_pages.max(1) {
+        cache.clear();
+    }
+    cache.insert(page_no, page);
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct SimpleTransaction<V: Vfs> {
     vfs: Arc<V>,
@@ -8920,9 +8939,13 @@ where
         if self.journal_mode == JournalMode::Wal {
             if let Some(data) = read_page_from_wal_backend(&self.wal_backend, cx, page_no)? {
                 let page = PageData::from_vec(data);
-                self.txn_read_cache
-                    .borrow_mut()
-                    .insert(page_no, page.clone());
+                cache_transaction_read_page(
+                    &mut self.txn_read_cache.borrow_mut(),
+                    page_no,
+                    page.clone(),
+                    self.vfs.is_memory(),
+                    TXN_READ_CACHE_MAX_PAGES,
+                );
                 return Ok(page);
             }
         }
@@ -8948,9 +8971,13 @@ where
                 .publish_observed_page(cx, publish_update, page_no, page.clone());
         }
         // Cache the page read from inner.lock() for future reads.
-        self.txn_read_cache
-            .borrow_mut()
-            .insert(page_no, page.clone());
+        cache_transaction_read_page(
+            &mut self.txn_read_cache.borrow_mut(),
+            page_no,
+            page.clone(),
+            self.vfs.is_memory(),
+            TXN_READ_CACHE_MAX_PAGES,
+        );
         Ok(page)
     }
 
@@ -12278,6 +12305,59 @@ mod tests {
         txn.free_page(&cx, page).unwrap();
         assert!(txn.txn_read_cache.borrow().get(&page).is_none());
         assert!(!txn.cache.contains(page));
+    }
+
+    #[test]
+    fn transaction_read_cache_rolls_over_for_file_backed_scans() {
+        let mut cache = PagePageMap::default();
+        let first = PageNumber::new(1).unwrap();
+        let second = PageNumber::new(2).unwrap();
+        let third = PageNumber::new(3).unwrap();
+
+        cache_transaction_read_page(
+            &mut cache,
+            first,
+            PageData::zeroed(PageSize::DEFAULT),
+            false,
+            2,
+        );
+        cache_transaction_read_page(
+            &mut cache,
+            second,
+            PageData::zeroed(PageSize::DEFAULT),
+            false,
+            2,
+        );
+        cache_transaction_read_page(
+            &mut cache,
+            third,
+            PageData::zeroed(PageSize::DEFAULT),
+            false,
+            2,
+        );
+
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&third));
+    }
+
+    #[test]
+    fn transaction_read_cache_keeps_memory_vfs_overlay_pages() {
+        let mut cache = PagePageMap::default();
+        let first = PageNumber::new(1).unwrap();
+        let second = PageNumber::new(2).unwrap();
+        let third = PageNumber::new(3).unwrap();
+
+        for page_no in [first, second, third] {
+            cache_transaction_read_page(
+                &mut cache,
+                page_no,
+                PageData::zeroed(PageSize::DEFAULT),
+                true,
+                2,
+            );
+        }
+
+        assert_eq!(cache.len(), 3);
     }
 
     #[test]
