@@ -46106,6 +46106,10 @@ impl Connection {
         Ok(())
     }
 
+    fn integrity_ownership_exempts_page(page_size: PageSize, raw_page_no: u32) -> bool {
+        raw_page_no == fsqlite_pager::lock_byte_page(page_size)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn walk_integrity_overflow_chain(
         cx: &Cx,
@@ -46462,7 +46466,13 @@ impl Connection {
         }
 
         if !auto_vacuum_enabled {
+            // SQLite reserves the lock-byte page but does not assign it to a
+            // B-tree or freelist. Once a database grows past that page, it is
+            // therefore intentionally absent from the ownership map.
             for raw_page_no in 1..=total_pages {
+                if Self::integrity_ownership_exempts_page(page_size, raw_page_no) {
+                    continue;
+                }
                 let Some(page_no) = PageNumber::new(raw_page_no) else {
                     continue;
                 };
@@ -156928,6 +156938,25 @@ mod pager_routing_tests {
             "in-transaction integrity_check must ignore the deferred/stale freelist_count \
              header (GH#113); got: {message}"
         );
+    }
+
+    #[test]
+    fn test_integrity_check_ownership_skips_reserved_lock_byte_page() {
+        let page_size = PageSize::new(4096).expect("valid page size");
+        let lock_page = fsqlite_pager::lock_byte_page(page_size);
+
+        assert_eq!(lock_page, 262_145);
+        assert!(Connection::integrity_ownership_exempts_page(
+            page_size, lock_page
+        ));
+        assert!(!Connection::integrity_ownership_exempts_page(
+            page_size,
+            lock_page - 1
+        ));
+        assert!(!Connection::integrity_ownership_exempts_page(
+            page_size,
+            lock_page + 1
+        ));
     }
 
     #[test]
