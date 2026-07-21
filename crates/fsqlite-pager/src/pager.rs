@@ -2999,6 +2999,12 @@ impl StripedCounter64 {
 }
 
 const ATOMIC_PUBLISHED_PAGE_LIMIT: u32 = 65_535;
+/// Maximum resident pages in the shared published snapshot plane.
+///
+/// The plane is an optimization: a miss already falls back to the page cache
+/// or pager inner state. Keeping it bounded prevents a long sequential scan
+/// from retaining a second in-memory copy of the entire database.
+const PUBLISHED_PAGE_PLANE_MAX_PAGES: usize = 16_384;
 /// Minimum size of the direct-index slot plane regardless of the initial
 /// database size. Each slot pays one `pthread_mutex_t` / `AtomicBool` /
 /// `AtomicUsize` (~80-100 bytes + a pthread_mutex_init syscall) at
@@ -3110,6 +3116,13 @@ impl AtomicPublishedPages {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn contains(&self, page_no: PageNumber) -> bool {
+        let Some(idx) = self.slot_index(page_no) else {
+            return false;
+        };
+        self.slots[idx].present.load(AtomicOrdering::Acquire)
     }
 
     fn insert(&self, page_no: PageNumber, page: PageData) -> bool {
@@ -3326,6 +3339,10 @@ impl ConcurrentPublishedPages {
         self.pages.get(&page_no).map(|page| page.value().clone())
     }
 
+    fn contains(&self, page_no: PageNumber) -> bool {
+        self.pages.contains_key(&page_no)
+    }
+
     /// Insert a page into the concurrent overflow plane.
     fn insert(&self, page_no: PageNumber, page: PageData) -> bool {
         let inserted = self.pages.insert(page_no, page).is_none();
@@ -3421,6 +3438,14 @@ impl PublishedPages {
             self.atomic.get(page_no)
         } else {
             self.overflow.get(page_no)
+        }
+    }
+
+    fn contains(&self, page_no: PageNumber) -> bool {
+        if self.atomic.accepts(page_no) {
+            self.atomic.contains(page_no)
+        } else {
+            self.overflow.contains(page_no)
         }
     }
 
@@ -3782,6 +3807,18 @@ impl PublishedPagerState {
         )
     }
 
+    fn page_plane_is_current(&self) -> bool {
+        self.page_plane_visible_commit_seq.load(AtomicOrdering::Acquire)
+            == self.visible_commit_seq.load(AtomicOrdering::Acquire)
+    }
+
+    fn can_admit_published_pages(&self, incoming_pages: usize) -> bool {
+        self.pages
+            .len()
+            .saturating_add(incoming_pages)
+            <= PUBLISHED_PAGE_PLANE_MAX_PAGES
+    }
+
     fn should_skip_stale_publish(
         &self,
         cx: &Cx,
@@ -3817,6 +3854,23 @@ impl PublishedPagerState {
         page_no: PageNumber,
         page: PageData,
     ) -> bool {
+        self.publish_observed_page_limited(
+            cx,
+            update,
+            page_no,
+            page,
+            PUBLISHED_PAGE_PLANE_MAX_PAGES,
+        )
+    }
+
+    fn publish_observed_page_limited(
+        &self,
+        cx: &Cx,
+        update: PublishedPagerUpdate,
+        page_no: PageNumber,
+        page: PageData,
+        max_pages: usize,
+    ) -> bool {
         let _publish_guard = self
             .publish_lock
             .lock()
@@ -3830,6 +3884,28 @@ impl PublishedPagerState {
                 page_no = page_no.get(),
                 publication_mode = SNAPSHOT_PUBLICATION_MODE,
                 "skipping stale published page observation"
+            );
+            return false;
+        }
+        // A lagging plane can contain stale bytes from a prior commit. Do not
+        // republish a single observed page and accidentally mark that partial
+        // plane current again; readers will use the documented cache/inner
+        // fallback until a full invalidation resets the plane.
+        if !self.page_plane_is_current() {
+            return false;
+        }
+
+        let existing_page = self.pages.contains(page_no);
+        if !existing_page && self.pages.len() >= max_pages {
+            tracing::trace!(
+                target: "fsqlite.snapshot_publication",
+                trace_id = cx.trace_id(),
+                run_id = "pager-publication",
+                scenario_id = "published_page_plane_capacity_reached",
+                page_no = page_no.get(),
+                max_pages,
+                publication_mode = SNAPSHOT_PUBLICATION_MODE,
+                "skipping observed page publication after reaching the bounded plane capacity"
             );
             return false;
         }
@@ -4014,15 +4090,18 @@ impl PublishedPagerState {
             self.pages.retain(|page_no| page_no.get() <= update.db_size);
         }
 
-        // Bulk insert committed pages
-        self.pages.insert_batch(
-            write_set
-                .iter()
-                .map(|(&page_no, staged)| (page_no, staged.published_page())),
-        );
+        let publish_pages = self.page_plane_is_current()
+            && self.can_admit_published_pages(write_set.len());
+        if publish_pages {
+            self.pages.insert_batch(
+                write_set
+                    .iter()
+                    .map(|(&page_no, staged)| (page_no, staged.published_page())),
+            );
+        }
 
         let page_set_size = self.pages.len();
-        self.finalize_publish(cx, update, page_set_size, start, true);
+        self.finalize_publish(cx, update, page_set_size, start, publish_pages);
     }
 
     fn publish_commit_consuming_pages<I>(&self, cx: &Cx, update: PublishedPagerUpdate, pages: I)
@@ -4049,14 +4128,19 @@ impl PublishedPagerState {
             self.pages.retain(|page_no| page_no.get() <= update.db_size);
         }
 
-        self.pages.insert_batch(
-            pages
-                .into_iter()
-                .map(|(page_no, staged)| (page_no, staged.into_published_page())),
-        );
+        let pages = pages.into_iter().collect::<Vec<_>>();
+        let publish_pages = self.page_plane_is_current()
+            && self.can_admit_published_pages(pages.len());
+        if publish_pages {
+            self.pages.insert_batch(
+                pages
+                    .into_iter()
+                    .map(|(page_no, staged)| (page_no, staged.into_published_page())),
+            );
+        }
 
         let page_set_size = self.pages.len();
-        self.finalize_publish(cx, update, page_set_size, start, true);
+        self.finalize_publish(cx, update, page_set_size, start, publish_pages);
     }
 
     fn publish_commit_single_page(
@@ -4087,9 +4171,12 @@ impl PublishedPagerState {
                 .retain(|published_page_no| published_page_no.get() <= update.db_size);
         }
 
-        let _ = self.pages.insert(page_no, staged.into_published_page());
+        let publish_pages = self.page_plane_is_current() && self.can_admit_published_pages(1);
+        if publish_pages {
+            let _ = self.pages.insert(page_no, staged.into_published_page());
+        }
         let page_set_size = self.pages.len();
-        self.finalize_publish(cx, update, page_set_size, start, true);
+        self.finalize_publish(cx, update, page_set_size, start, publish_pages);
     }
 
     /// Publish commit by draining staged pages when the caller no longer needs
@@ -25233,6 +25320,62 @@ mod tests {
             CommitSeq::new(7),
             "bead_id={BEAD_ID} case=observed_page_keeps_commit_seq"
         );
+    }
+
+    #[test]
+    fn test_observed_page_publication_stops_at_capacity() {
+        let published = PublishedPagerState::new(4, CommitSeq::new(7), JournalMode::Wal, 0);
+        let cx = Cx::new();
+        let update = PublishedPagerUpdate {
+            visible_commit_seq: CommitSeq::new(7),
+            db_size: 4,
+            journal_mode: JournalMode::Wal,
+            freelist_count: 0,
+            checkpoint_active: false,
+        };
+        let page_two = PageNumber::new(2).unwrap();
+        let page_three = PageNumber::new(3).unwrap();
+
+        assert!(published.publish_observed_page_limited(
+            &cx,
+            update,
+            page_two,
+            PageData::from_vec(sample_page(0x22)),
+            1,
+        ));
+        assert!(!published.publish_observed_page_limited(
+            &cx,
+            update,
+            page_three,
+            PageData::from_vec(sample_page(0x33)),
+            1,
+        ));
+        assert_eq!(published.snapshot().page_set_size, 1);
+        assert!(published.try_get_page(page_two).is_some());
+        assert!(published.try_get_page(page_three).is_none());
+    }
+
+    #[test]
+    fn test_observed_page_publication_does_not_resync_a_lagging_plane() {
+        let published = PublishedPagerState::new(4, CommitSeq::new(7), JournalMode::Wal, 0);
+        let cx = Cx::new();
+        let update = PublishedPagerUpdate {
+            visible_commit_seq: CommitSeq::new(8),
+            db_size: 4,
+            journal_mode: JournalMode::Wal,
+            freelist_count: 0,
+            checkpoint_active: false,
+        };
+        published.publish_metadata_only(&cx, update);
+
+        assert!(!published.publish_observed_page(
+            &cx,
+            update,
+            PageNumber::new(2).unwrap(),
+            PageData::from_vec(sample_page(0x22)),
+        ));
+        assert_eq!(published.page_plane_visible_commit_seq(), CommitSeq::new(7));
+        assert_eq!(published.snapshot().visible_commit_seq, CommitSeq::new(8));
     }
 
     #[test]
